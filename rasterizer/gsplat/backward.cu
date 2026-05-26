@@ -152,7 +152,8 @@ inline __device__ void warpSum2(float2& val, cg::thread_block_tile<32>& tile){
 
 inline __device__ void warpSum(float& val, cg::thread_block_tile<32>& tile){
 #ifdef USE_HIP
-    val = block_reduce_sum(val, WARP_SIZE);
+    // warpSum3/warpSum2 already use warp_reduce_sum directly; match that here.
+    val = warp_reduce_sum(val, WARP_SIZE);
 #else
     val = cg::reduce(tile, val, cg::plus<float>());
 #endif
@@ -276,13 +277,8 @@ __global__ void rasterize_backward_kernel(
             }
             // if all threads are inactive in this warp, skip this loop
 #ifdef USE_HIP
-            int valid_warp = 0;
-            for (int i = 0; i < WARP_SIZE; i++) {
-                valid_warp |= __shfl(valid, i);
-            }
-            if (!valid_warp) {
+            if (!__any(valid)) {
                 continue;
-
             }
 #else
             if(!warp.any(valid)){
@@ -332,7 +328,15 @@ __global__ void rasterize_backward_kernel(
             warpSum3(v_conic_local, warp);
             warpSum2(v_xy_local, warp);
             warpSum(v_opacity_local, warp);
+#ifdef USE_HIP
+            // After warp_reduce_sum with __shfl_down on wave-64, only the lane-0
+            // thread of each 64-wide wave holds the correct reduced value.
+            // tiled_partition<32>::thread_rank()==0 selects threads 0,32,64,...
+            // but thread 32 holds only a partial sum — use WARP_SIZE stride instead.
+            if (threadIdx.x % WARP_SIZE == 0) {
+#else
             if (warp.thread_rank() == 0) {
+#endif
                 int32_t g = id_batch[t];
                 float* v_rgb_ptr = (float*)(v_rgb);
                 atomicAdd(v_rgb_ptr + 3*g + 0, v_rgb_local.x);

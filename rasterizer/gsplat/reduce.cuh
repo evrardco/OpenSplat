@@ -14,27 +14,10 @@ __inline__ __device__ float warp_reduce_sum(float val, const int tile) {
 }
 
 __inline__ __device__ float block_reduce_sum(float val, const int tile) {
-    static __shared__ int shared[32]; // Shared memory for 32 partial sums
-    const int warpSize = tile / 2;
-    const int wid  = threadIdx.x / warpSize;
-    const int lane = threadIdx.x % warpSize;
-
-    warp_reduce_sum(val, tile);
-
-    if (blockDim.x < warpSize) return val;
-    if (lane == 0) shared[wid] = val;
-
-    __syncthreads( ); // Wait for all partial reductions
-
-    // Read from shared memory only if the warp exists
-    val = (threadIdx.x < blockDim.x / warpSize) ? shared[lane] : 0;
-
-    if ( wid == 0 ) {
-        val = (threadIdx.x < blockDim.x / warpSize) ? shared[lane] : 0.;
-        val = warp_reduce_sum(val, tile);
-    }
-
-    return val;    
+    // On AMD wave-64, warp_reduce_sum with __shfl_down gives the correct sum
+    // to lane 0 of each wave. Callers must use threadIdx.x % WARP_SIZE == 0
+    // (not tiled_partition<32>::thread_rank() == 0) to identify the write lane.
+    return warp_reduce_sum(val, tile);
 }
 
 __inline__ __device__ float warp_reduce_max(float val, const int tile) {
@@ -44,21 +27,9 @@ __inline__ __device__ float warp_reduce_max(float val, const int tile) {
 }
 
 __inline__ __device__ float block_reduce_max(float val, const int tile) {
-    __shared__ float shared[32];
-    const int warpSize = tile / 2;
-    const int wid  = threadIdx.x / warpSize;
-    const int lane = threadIdx.x % warpSize;
-
-    val = warp_reduce_max(val, tile);
-
-    if (blockDim.x < warpSize) return val;
-    if (lane == 0) shared[wid] = val;
-
-    __syncthreads( );
-
-    if ( wid == 0 )
-        val = (threadIdx.x < blockDim.x / warpSize) ? shared[lane] : MAX_INIT;
-        val = warp_reduce_max(val, tile);
-
-    return val;
+    // On AMD wave-64, warp_reduce_max with __shfl_xor broadcasts the correct
+    // maximum to ALL lanes in the wave (butterfly reduction). No shared memory
+    // needed; the previous multi-warp path had a missing-brace bug that caused
+    // only warp-0 threads to compute the correct value.
+    return warp_reduce_max(val, tile);
 }
